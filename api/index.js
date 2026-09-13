@@ -4,6 +4,7 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 const { format } = require('date-fns');
 const { toZonedTime } = require('date-fns-tz');
 const { createClient } = require('@supabase/supabase-js');
@@ -22,9 +23,13 @@ const {
 } = require('../lib/snsVideoLiffForm');
 const {
   normalizeDisclosureRequest,
+  normalizePasswordSetupRequest,
   passwordMatches,
+  hashDisclosurePassword,
+  verifyDisclosurePassword,
   getRequestAuditContext
 } = require('../lib/snsVideoBankDisclosure');
+const { normalizeStaffActionRequest, normalizeRoleChangeRequest } = require('../lib/staffAdministration');
 
 const app = express();
 app.use(cors({
@@ -90,7 +95,30 @@ const LIFF_ID = process.env.SNS_VIDEO_LIFF_ID;
 const SNS_VIDEO_LIFF_URL = LIFF_ID ? `https://liff.line.me/${LIFF_ID}` : null;
 const SNS_VIDEO_CONSENT_LIFF_URL = SNS_VIDEO_LIFF_URL ? `${SNS_VIDEO_LIFF_URL}?mode=consent` : null;
 const SNS_VIDEO_FORM_ORIGIN = process.env.SNS_VIDEO_FORM_ORIGIN || 'https://trb-backend.vercel.app';
-const SNS_VIDEO_LIFF_FORM_VERSION = '2026-09-02';
+const SNS_VIDEO_LIFF_FORM_VERSION = '2026-09-03';
+
+// 同一プロバイダー配下の既存TRB Bike TourとTRB Bike Tour STAFFを併用する。
+// Webhook処理中の返信・画像取得は受信チャネルのトークンを使い、管理者承認などの
+// 非同期Push通知はスタッフが最後に利用した主チャネルへ送る。
+const lineChannelContext = new AsyncLocalStorage();
+const LINE_CHANNELS = {
+  legacy: { accessToken: LINE_CHANNEL_ACCESS_TOKEN },
+  staff: { accessToken: TRB_STAFF_LINE_CHANNEL_ACCESS_TOKEN }
+};
+
+function getLineChannelConfig(channel = 'legacy') {
+  const selected = LINE_CHANNELS[channel] || LINE_CHANNELS.legacy;
+  // STAFF用の値が未設定の期間でも、既存勤怠用チャネルを停止させない。
+  return selected && selected.accessToken ? selected : LINE_CHANNELS.legacy;
+}
+
+function getCurrentLineChannel() {
+  return lineChannelContext.getStore() || { key: 'legacy', ...getLineChannelConfig('legacy') };
+}
+
+function getCurrentLineAccessToken() {
+  return getCurrentLineChannel().accessToken || LINE_CHANNEL_ACCESS_TOKEN;
+}
 
 // --- Supabase クライアント ---
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
@@ -112,6 +140,8 @@ async function getUserInfo(uid) {
       id: data.id,
       name: data.name || uid,
       role: data.role || 'メインドライバー',
+      isActive: data.is_active !== false,
+      preferredLineChannel: data.preferred_line_channel === 'staff' ? 'staff' : 'legacy',
       hourlyWage: data.hourly_wage || 0,
       state: data.state || '',
       stateData: data.state_data || {}
@@ -129,6 +159,7 @@ async function ensureUserExists(uid) {
         line_uid: uid,
         name: '',
         role: 'メインドライバー',
+        is_active: true,
         hourly_wage: 0,
         state: ''
       }]);
@@ -143,6 +174,21 @@ async function setUserState(uid, state, stateData = {}) {
     .update({ state: state, state_data: stateData })
     .eq('line_uid', uid);
   if (error) console.error('setUserState error:', error);
+}
+
+async function rememberPreferredLineChannel(uid, channel) {
+  if (channel !== 'staff' && channel !== 'legacy') return;
+  await ensureUserExists(uid);
+  const { error } = await supabase
+    .from('users')
+    .update({ preferred_line_channel: channel })
+    .eq('line_uid', uid);
+  if (error) console.error('rememberPreferredLineChannel error:', error);
+}
+
+async function getPreferredLineAccessToken(uid) {
+  const user = await getUserInfo(uid);
+  return getLineChannelConfig(user ? user.preferredLineChannel : 'legacy').accessToken;
 }
 
 // --- 勤怠打刻ロジック ---
@@ -180,6 +226,10 @@ async function handleLocation(uid, lat, lng, replyToken) {
   try {
     await ensureUserExists(uid);
     const user = await getUserInfo(uid);
+    if (user && user.isActive === false) {
+      await replyToUser(replyToken, 'このスタッフ登録は無効化されています。勤務を再開する場合は管理者へご連絡ください。');
+      return;
+    }
     const gps = `${lat},${lng}`;
     const now = toZonedTime(new Date(), 'Asia/Tokyo');
     const todayStr = format(now, 'yyyy-MM-dd');
@@ -528,7 +578,7 @@ async function handleExpenseReceiptImage(uid, messageId, replyToken) {
   try {
     const content = await axios.get(`https://api-data.line.me/v2/bot/message/${messageId}/content`, {
       responseType: 'arraybuffer',
-      headers: { 'Authorization': `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}` }
+      headers: { 'Authorization': `Bearer ${getCurrentLineAccessToken()}` }
     });
     const contentType = String(content.headers['content-type'] || 'image/jpeg').toLowerCase();
     const ext = contentType.includes('png') ? 'png' : (contentType.includes('webp') ? 'webp' : 'jpg');
@@ -680,6 +730,11 @@ async function handleTextMessage(uid, text, replyToken, messageId = null) {
   await ensureUserExists(uid);
   const user = await getUserInfo(uid);
   const state = user ? user.state : '';
+
+  if (user && user.isActive === false) {
+    await replyToUser(replyToken, 'このスタッフ登録は無効化されています。操作を再開する場合は管理者へご連絡ください。');
+    return;
+  }
 
   // どのフロー中でも「キャンセル」でリセットできる
   if (text === 'キャンセル' || text === 'cancel') {
@@ -854,7 +909,7 @@ async function handleRegisterName(uid, text, replyToken) {
   }
   await supabase.from('users').update({ name: name }).eq('line_uid', uid);
   await setUserState(uid, 'REGISTER_ROLE');
-  await replyToUser(replyToken, `お名前「${name}」を登録しました。\n\n役職を入力してください。\n1. メインドライバー\n2. サブドライバー\n\n「1」または「2」を送信してください。`);
+  await replyToUser(replyToken, `お名前「${name}」を登録しました。\n\n役職を入力してください。\n1. メインドライバー\n2. サブドライバー\n3. ガイド\n\n「1」「2」または「3」を送信してください。`);
 }
 
 async function handleRegisterWage(uid, text, replyToken) {
@@ -869,8 +924,10 @@ async function handleRegisterRole(uid, text, replyToken) {
     role = 'メインドライバー';
   } else if (text === '2' || text.includes('サブ')) {
     role = 'サブドライバー';
+  } else if (text === '3' || text.includes('ガイド')) {
+    role = 'ガイド';
   } else {
-    await replyToUser(replyToken, '「1」（メインドライバー）または「2」（サブドライバー）を送信してください。');
+    await replyToUser(replyToken, '「1」（メインドライバー）、「2」（サブドライバー）または「3」（ガイド）を送信してください。');
     return;
   }
   await supabase.from('users').update({ role: role }).eq('line_uid', uid);
@@ -1082,16 +1139,17 @@ async function replyWithAccessToken(replyToken, message, accessToken, logLabel =
   }
 }
 
-async function pushToUser(uid, message) {
-  return pushWithAccessToken(uid, message, LINE_CHANNEL_ACCESS_TOKEN, 'pushToUser');
+async function pushToUser(uid, message, explicitAccessToken = null) {
+  const accessToken = explicitAccessToken || await getPreferredLineAccessToken(uid);
+  return pushWithAccessToken(uid, message, accessToken, 'pushToUser');
 }
 
 async function replyToUser(replyToken, message) {
-  return replyWithAccessToken(replyToken, message, LINE_CHANNEL_ACCESS_TOKEN, 'replyToUser');
+  return replyWithAccessToken(replyToken, message, getCurrentLineAccessToken(), 'replyToUser');
 }
 
-async function replyToStaffSnsUser(replyToken, message) {
-  return replyWithAccessToken(replyToken, message, TRB_STAFF_LINE_CHANNEL_ACCESS_TOKEN, 'replyToStaffSnsUser');
+async function replyToStaffUser(replyToken, message) {
+  return replyWithAccessToken(replyToken, message, getLineChannelConfig('staff').accessToken, 'replyToStaffUser');
 }
 
 function verifyLineWebhookSignature(rawBody, signature, channelSecret) {
@@ -1104,24 +1162,24 @@ function verifyLineWebhookSignature(rawBody, signature, channelSecret) {
 
 async function sendStaffSnsConsentGuide(replyToken, preface = '') {
   if (!LINE_LOGIN_CHANNEL_ID || !LIFF_ID || !SNS_VIDEO_CONSENT_LIFF_URL) {
-    await replyToStaffSnsUser(replyToken, '参加同意の案内は現在準備中です。恐れ入りますが、管理者へご連絡ください。');
+    await replyToUser(replyToken, '参加同意の案内は現在準備中です。恐れ入りますが、管理者へご連絡ください。');
     return;
   }
   const intro = preface ? `${preface}\n\n` : '';
-  await replyToStaffSnsUser(replyToken, `${intro}【SNS動画施策｜参加同意】\n内容の確認と同意は、以下の専用画面から行えます。\n\n${SNS_VIDEO_CONSENT_LIFF_URL}\n\n同意後、振込先を登録する場合は「口座登録」と送信してください。口座情報をこのLINEトークへ送信しないでください。`);
+  await replyToUser(replyToken, `${intro}【SNS動画施策｜参加同意】\n内容の確認と同意は、以下の専用画面から行えます。\n\n${SNS_VIDEO_CONSENT_LIFF_URL}\n\n同意後、振込先を登録する場合は「口座登録」と送信してください。口座情報をこのLINEトークへ送信しないでください。`);
 }
 
 async function sendStaffSnsBankGuide(replyToken) {
   if (!BANK_INFO_ENCRYPTION_KEY || String(BANK_INFO_ENCRYPTION_KEY).length < 32 || !LINE_LOGIN_CHANNEL_ID || !LIFF_ID || !SNS_VIDEO_LIFF_URL) {
-    await replyToStaffSnsUser(replyToken, '口座登録の受付準備中です。恐れ入りますが、管理者へご連絡ください。');
+    await replyToUser(replyToken, '口座登録の受付準備中です。恐れ入りますが、管理者へご連絡ください。');
     return;
   }
-  await replyToStaffSnsUser(replyToken, `【SNS動画施策｜振込先口座登録】\n以下の専用フォームを開いて入力してください。口座情報は、このLINEトークには送信しないでください。\n\n${SNS_VIDEO_LIFF_URL}`);
+  await replyToUser(replyToken, `【SNS動画施策｜振込先口座登録】\n以下の専用フォームを開いて入力してください。口座情報は、このLINEトークには送信しないでください。\n\n${SNS_VIDEO_LIFF_URL}`);
 }
 
-// STAFFアカウントはSNS動画施策の窓口だけに限定する。勤怠・経費・シフト・日報の状態や
-// 登録データをこのアカウントから作成しないため、既存アカウントの勤怠フローへは渡さない。
-async function handleStaffSnsTextMessage(uid, text, replyToken) {
+// STAFFは勤怠・経費・シフト・日報・SNS動画施策をまとめて扱うスタッフ用主チャネル。
+// SNS同意だけは、古い即時保存ではなく本人確認を伴うLIFF画面を必ず案内する。
+async function handleStaffMainTextMessage(uid, text, replyToken, messageId = null) {
   if (['参加同意', '参加同意内容', 'SNS動画施策', 'SNS動画施策の同意'].includes(text)) {
     await sendStaffSnsConsentGuide(replyToken);
     return;
@@ -1135,48 +1193,65 @@ async function handleStaffSnsTextMessage(uid, text, replyToken) {
     return;
   }
   if (text === 'マニュアル' || text === '使い方') {
-    await replyToStaffSnsUser(replyToken, '【SNS動画施策のご案内】\n参加同意は「参加同意」、振込先口座の登録は「口座登録」と送信してください。\n\nスタッフ用マニュアル：\nhttps://trbsystemdev-blip.github.io/trb-liff/manual.html');
+    await replyToUser(replyToken, '【TRB Bike Tour STAFF｜操作案内】\n勤怠・経費・シフト・日報・SNS動画施策をこのアカウントから操作できます。\n\nSNS動画施策は、参加同意を「参加同意」、振込先口座の登録を「口座登録」と送信してください。\n\nスタッフ用マニュアル：\nhttps://trbsystemdev-blip.github.io/trb-liff/manual.html');
     return;
   }
-  if (looksLikeBankInfoMessage(text)) {
-    await replyToStaffSnsUser(replyToken, '安全のため、銀行名・支店名・口座番号・名義カナはこのLINEトークに送信しないでください。\n\n「口座登録」と送信し、専用フォームから入力してください。');
-    return;
-  }
-  await replyToStaffSnsUser(replyToken, 'このアカウントはSNS動画施策の専用窓口です。\n\n参加同意は「参加同意」、振込先登録は「口座登録」、案内の確認は「マニュアル」と送信してください。\n\n勤怠・経費・シフト・日報は、これまで使用している公式LINEから操作してください。');
+  await handleTextMessage(uid, text, replyToken, messageId);
+}
+
+async function processLineChannelEvent(event, channelKey) {
+  const channel = getLineChannelConfig(channelKey);
+  return lineChannelContext.run({ key: channelKey, ...channel }, async () => {
+    const uid = event && event.source && event.source.userId;
+    const replyToken = event && event.replyToken;
+    if (!uid || !replyToken) return;
+
+    // STAFFを利用したスタッフは、承認・却下などの後続PushもSTAFFへ返す。
+    // legacy側の利用だけでは既存の送信先を変えない。
+    if (channelKey === 'staff') await rememberPreferredLineChannel(uid, 'staff');
+
+    if (event.type === 'message' && event.message) {
+      if (event.message.type === 'text') {
+        const text = String(event.message.text || '').trim();
+        if (channelKey === 'staff') {
+          await handleStaffMainTextMessage(uid, text, replyToken, event.message.id || null);
+        } else {
+          await handleTextMessage(uid, text, replyToken, event.message.id || null);
+        }
+      } else if (event.message.type === 'location') {
+        await handleLocation(uid, event.message.latitude, event.message.longitude, replyToken);
+      } else if (event.message.type === 'image') {
+        await handleExpenseReceiptImage(uid, event.message.id, replyToken);
+      }
+      return;
+    }
+
+    if (event.type === 'follow') {
+      await ensureUserExists(uid);
+      const welcome = channelKey === 'staff'
+        ? 'TRB Bike Tour STAFFへようこそ！\n\nこのアカウントで、出勤・退勤打刻、打刻申告、日報、シフト、経費報告、入金報告、SNS動画施策の参加同意・口座登録を操作できます。\n\n打刻は「打刻」と送信後、位置情報を送ってください。SNS動画施策は「参加同意」、口座登録は「口座登録」と送信してください。'
+        : 'TRB勤怠管理システムへようこそ！\nメニューから操作してください。\n\n出勤・退勤は「打刻」ボタンから位置情報を送信してください。';
+      await replyToUser(replyToken, welcome);
+    }
+  });
 }
 
 // --- エンドポイント ---
+// 既存TRB Bike Tour／勤怠用チャネル。動作とURLを維持する。
 app.post('/webhook', async (req, res) => {
   try {
-    const events = req.body.events;
-    if (!events || events.length === 0) return res.status(200).send('OK');
-
-    for (const event of events) {
-      const uid = event.source.userId;
-      const replyToken = event.replyToken;
-
-      if (event.type === 'message') {
-        if (event.message.type === 'text') {
-          await handleTextMessage(uid, event.message.text.trim(), replyToken, event.message.id || null);
-        } else if (event.message.type === 'location') {
-          await handleLocation(uid, event.message.latitude, event.message.longitude, replyToken);
-        } else if (event.message.type === 'image') {
-          await handleExpenseReceiptImage(uid, event.message.id, replyToken);
-        }
-      } else if (event.type === 'follow') {
-        await ensureUserExists(uid);
-        await replyToUser(replyToken, 'TRB勤怠管理システムへようこそ！\nメニューから操作してください。\n\n出勤・退勤は「打刻」ボタンから位置情報を送信してください。');
-      }
-    }
-    res.status(200).send('OK');
+    const events = req.body && req.body.events;
+    if (!Array.isArray(events) || events.length === 0) return res.status(200).send('OK');
+    for (const event of events) await processLineChannelEvent(event, 'legacy');
+    return res.status(200).send('OK');
   } catch (err) {
     console.error('Webhook error:', err);
-    res.status(500).send('Error');
+    return res.status(500).send('Error');
   }
 });
 
-// TRB Bike Tour STAFF（@628wxzwj）専用。既存の/webhookには変更を加えず、
-// STAFFチャネルのシークレットによる署名検証が通ったSNS動画施策イベントだけを受け付ける。
+// TRB Bike Tour STAFF（@628wxzwj）用。勤怠とSNS動画施策を同じ主チャネルで扱う。
+// STAFFチャネルのシークレットによる署名検証が通ったイベントだけを受け付ける。
 app.post('/webhook/sns-video-staff', async (req, res) => {
   if (!TRB_STAFF_LINE_CHANNEL_ACCESS_TOKEN || !TRB_STAFF_LINE_CHANNEL_SECRET) {
     console.error('STAFF SNS webhook is not configured');
@@ -1190,17 +1265,7 @@ app.post('/webhook/sns-video-staff', async (req, res) => {
     const events = req.body && req.body.events;
     if (!Array.isArray(events) || events.length === 0) return res.status(200).send('OK');
 
-    for (const event of events) {
-      const uid = event && event.source && event.source.userId;
-      const replyToken = event && event.replyToken;
-      if (!uid || !replyToken) continue;
-
-      if (event.type === 'follow') {
-        await replyToStaffSnsUser(replyToken, 'TRB Bike Tour STAFFへようこそ。\n\nこのアカウントはSNS動画施策の専用窓口です。参加をご希望の方は「参加同意」と送信してください。\n\n振込先口座は、同意後に「口座登録」と送信して届く専用フォームから登録します。口座情報をLINEトークへ送信しないでください。');
-      } else if (event.type === 'message' && event.message && event.message.type === 'text') {
-        await handleStaffSnsTextMessage(uid, String(event.message.text || '').trim(), replyToken);
-      }
-    }
+    for (const event of events) await processLineChannelEvent(event, 'staff');
     return res.status(200).send('OK');
   } catch (err) {
     console.error('STAFF SNS webhook error:', err);
@@ -1479,7 +1544,10 @@ app.post('/api/sns-video/liff-consent', requireSnsVideoFormOrigin, async (req, r
     const lineUid = lineProfile.sub;
     const user = await getUserInfo(lineUid);
     if (!user || !String(user.name || '').trim() || user.name === lineUid) {
-      return liffApiError(res, 403, 'スタッフ登録を確認できません。先にLINEで「登録」と送信し、氏名・役職の登録を完了してください。');
+      return liffApiError(res, 403, 'スタッフ登録を確認できません。先にLINEで「登録」と送信し、氏名を登録してください。役職未登録でもSNS動画施策は利用できます。');
+    }
+    if (user.isActive === false) {
+      return liffApiError(res, 403, 'このスタッフ登録は無効化されています。管理者へご連絡ください。');
     }
     await saveSnsVideoConsent(lineUid, null);
     const { error: accessLogError } = await supabase.from('sns_video_bank_account_access_logs').insert({
@@ -1518,7 +1586,10 @@ app.post('/api/sns-video/liff-account', requireSnsVideoFormOrigin, async (req, r
     const lineUid = lineProfile.sub;
     const user = await getUserInfo(lineUid);
     if (!user || !String(user.name || '').trim() || user.name === lineUid) {
-      return liffApiError(res, 403, 'スタッフ登録を確認できません。先にLINEで「登録」と送信し、氏名・役職の登録を完了してください。');
+      return liffApiError(res, 403, 'スタッフ登録を確認できません。先にLINEで「登録」と送信し、氏名を登録してください。役職未登録でもSNS動画施策は利用できます。');
+    }
+    if (user.isActive === false) {
+      return liffApiError(res, 403, 'このスタッフ登録は無効化されています。管理者へご連絡ください。');
     }
 
     const { data: consent, error: consentError } = await supabase
@@ -1607,6 +1678,35 @@ async function writeBankAccountAccessLog({ lineUid, viewerName = null, purpose, 
   return true;
 }
 
+async function writeStaffAdministrationAuditLog({ lineUid, staffName = null, action, reason, operatorName, outcome, req }) {
+  const { ipAddress, userAgent } = getRequestAuditContext(req);
+  const { error } = await supabase.from('staff_administration_audit_logs').insert({
+    line_uid: lineUid || 'system',
+    staff_name: staffName,
+    action,
+    action_reason: reason,
+    performed_by: operatorName,
+    outcome,
+    performed_at: new Date().toISOString(),
+    ip_address: ipAddress || null,
+    user_agent: userAgent || null
+  });
+  if (error) {
+    console.error('writeStaffAdministrationAuditLog error:', error.message);
+    return false;
+  }
+  return true;
+}
+
+async function getOriginalPasswordSetting() {
+  const { data, error } = await supabase
+    .from('sns_video_bank_original_password_settings')
+    .select('password_hash, updated_at, updated_by')
+    .eq('id', 1)
+    .maybeSingle();
+  return { data, error };
+}
+
 // スタッフ一覧取得
 app.get('/api/admin/users', adminAuth, async (req, res) => {
   const { data, error } = await supabase
@@ -1621,7 +1721,7 @@ app.get('/api/admin/users', adminAuth, async (req, res) => {
 app.get('/api/admin/sns-video-submissions', adminAuth, async (req, res) => {
   const { data: users, error: usersError } = await supabase
     .from('users')
-    .select('line_uid, name, role')
+    .select('line_uid, name, role, is_active')
     .order('name', { ascending: true });
   if (usersError) return res.json({ success: false, error: usersError.message });
 
@@ -1650,6 +1750,7 @@ app.get('/api/admin/sns-video-submissions', adminAuth, async (req, res) => {
       lineUid: user.line_uid,
       name: user.name || '未設定',
       role: user.role || '',
+      isActive: user.is_active !== false,
       consentedAt: consent ? consent.consented_at : null,
       accountStatus: account ? account.submission_status : 'not_submitted',
       accountSubmittedAt: account ? account.submitted_at : null,
@@ -1680,14 +1781,18 @@ app.post('/api/admin/sns-video-bank-account-original', adminAuth, async (req, re
   }
 
   const { lineUid, viewerName, purpose, disclosurePassword } = validated.value;
-  const configuredAdminPassword = getConfiguredAdminPassword();
-  if (!configuredAdminPassword) {
-    await writeBankAccountAccessLog({ lineUid, viewerName, purpose, outcome: 'rejected_admin_password_not_configured', req });
-    return liffApiError(res, 503, '支払い用原本確認の管理者パスワード設定を確認できません。');
+  const { data: passwordSetting, error: passwordSettingError } = await getOriginalPasswordSetting();
+  if (passwordSettingError) {
+    await writeBankAccountAccessLog({ lineUid, viewerName, purpose, outcome: 'rejected_original_password_setting_lookup', req });
+    return liffApiError(res, 503, '支払い用原本確認パスワードの設定を確認できません。SQL移行を確認してください。');
   }
-  if (!passwordMatches(disclosurePassword, configuredAdminPassword)) {
+  if (!passwordSetting) {
+    await writeBankAccountAccessLog({ lineUid, viewerName, purpose, outcome: 'rejected_original_password_not_initialized', req });
+    return liffApiError(res, 403, '支払い用原本確認パスワードが未設定です。管理画面で初期設定してください。');
+  }
+  if (!verifyDisclosurePassword(disclosurePassword, passwordSetting.password_hash)) {
     await writeBankAccountAccessLog({ lineUid, viewerName, purpose, outcome: 'rejected_reauthentication', req });
-    return liffApiError(res, 401, '管理者パスワードが一致しません。口座原本は表示されません。');
+    return liffApiError(res, 401, '原本確認用パスワードが一致しません。口座原本は表示されません。');
   }
 
   if (!BANK_INFO_ENCRYPTION_KEY || String(BANK_INFO_ENCRYPTION_KEY).length < 32) {
@@ -1731,6 +1836,161 @@ app.post('/api/admin/sns-video-bank-account-original', adminAuth, async (req, re
     await writeBankAccountAccessLog({ lineUid, viewerName, purpose, outcome: 'failed_decryption', req });
     return liffApiError(res, 500, '口座情報を復号できませんでした。暗号化鍵の設定を確認してください。');
   }
+});
+
+// 原本確認用の専用パスワード状態。ハッシュ・値は返さない。
+app.get('/api/admin/sns-video-bank-password-status', adminAuth, async (req, res) => {
+  const { data, error } = await getOriginalPasswordSetting();
+  if (error) return res.status(503).json({ success: false, error: '原本確認パスワード設定を確認できません。SQL移行を確認してください。' });
+  return res.json({ success: true, configured: Boolean(data), updatedAt: data ? data.updated_at : null, updatedBy: data ? data.updated_by : null });
+});
+
+// 現在の管理者パスワードで再認証してから、原本確認用の専用パスワードを設定・変更する。
+app.post('/api/admin/sns-video-bank-password', adminAuth, async (req, res) => {
+  const validated = normalizePasswordSetupRequest(req.body || {});
+  const rawOperatorName = String((req.body && req.body.operatorName) || '').trim().slice(0, 100);
+  const rawPurpose = String((req.body && req.body.purpose) || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+  if (!validated.ok) return res.status(400).json({ success: false, error: validated.message });
+  const { operatorName, purpose, currentAdminPassword, currentDisclosurePassword, newDisclosurePassword } = validated.value;
+  const configuredAdminPassword = getConfiguredAdminPassword();
+  if (!configuredAdminPassword || !passwordMatches(currentAdminPassword, configuredAdminPassword)) {
+    await writeStaffAdministrationAuditLog({ lineUid: 'system', action: 'bank_original_password_change', reason: rawPurpose || '未入力', operatorName: rawOperatorName || 'unknown', outcome: 'rejected_admin_reauthentication', req });
+    return res.status(401).json({ success: false, error: '現在の管理者パスワードが一致しません。変更していません。' });
+  }
+  const { data: existing, error: existingError } = await getOriginalPasswordSetting();
+  if (existingError) return res.status(503).json({ success: false, error: '原本確認パスワード設定を確認できません。SQL移行を確認してください。' });
+  if (existing && !verifyDisclosurePassword(currentDisclosurePassword, existing.password_hash)) {
+    await writeStaffAdministrationAuditLog({ lineUid: 'system', action: 'bank_original_password_change', reason: purpose, operatorName, outcome: 'rejected_current_original_password', req });
+    return res.status(401).json({ success: false, error: '現在の原本確認用パスワードが一致しません。変更していません。' });
+  }
+  const now = new Date().toISOString();
+  const { error: saveError } = await supabase.from('sns_video_bank_original_password_settings').upsert({
+    id: 1,
+    password_hash: hashDisclosurePassword(newDisclosurePassword),
+    updated_at: now,
+    updated_by: operatorName,
+    update_purpose: purpose
+  }, { onConflict: 'id' });
+  if (saveError) return res.status(500).json({ success: false, error: '原本確認用パスワードを保存できませんでした。' });
+  const outcome = existing ? 'bank_original_password_changed' : 'bank_original_password_initialized';
+  if (!await writeStaffAdministrationAuditLog({ lineUid: 'system', action: 'bank_original_password_change', reason: purpose, operatorName, outcome, req })) {
+    return res.status(503).json({ success: false, error: '監査ログを保存できないため、変更結果を確認してください。' });
+  }
+  return res.json({ success: true, configured: true, changed: Boolean(existing) });
+});
+
+async function findStaffByUid(lineUid) {
+  const { data, error } = await supabase.from('users').select('line_uid, name, role, is_active').eq('line_uid', lineUid).maybeSingle();
+  return { data, error };
+}
+
+async function validateStaffAdministrationAction(req, res, actionLabel) {
+  const validated = normalizeStaffActionRequest(req.body || {}, actionLabel);
+  if (!validated.ok) {
+    res.status(400).json({ success: false, error: validated.message });
+    return null;
+  }
+  const configuredAdminPassword = getConfiguredAdminPassword();
+  if (!configuredAdminPassword || !passwordMatches(validated.value.currentAdminPassword, configuredAdminPassword)) {
+    res.status(401).json({ success: false, error: '現在の管理者パスワードが一致しません。操作していません。' });
+    return null;
+  }
+  return validated.value;
+}
+
+async function validateStaffRoleChange(req, res) {
+  const validated = normalizeRoleChangeRequest(req.body || {});
+  if (!validated.ok) {
+    res.status(400).json({ success: false, error: validated.message });
+    return null;
+  }
+  const configuredAdminPassword = getConfiguredAdminPassword();
+  if (!configuredAdminPassword || !passwordMatches(validated.value.currentAdminPassword, configuredAdminPassword)) {
+    res.status(401).json({ success: false, error: '現在の管理者パスワードが一致しません。変更していません。' });
+    return null;
+  }
+  return validated.value;
+}
+
+async function countStaffRelatedRecords(lineUid) {
+  const targets = [
+    ['attendance', '勤怠'], ['reports', '日報'], ['shifts', 'シフト'], ['expenses', '経費'],
+    ['sns_video_consents', 'SNS参加同意'], ['sns_video_bank_account_drafts', 'SNS口座下書き'],
+    ['sns_video_bank_accounts', 'SNS口座登録'], ['sns_video_bank_account_access_logs', 'SNS口座監査ログ']
+  ];
+  const results = await Promise.all(targets.map(async ([table, label]) => {
+    const { count, error } = await supabase.from(table).select('line_uid', { count: 'exact', head: true }).eq('line_uid', lineUid);
+    if (error) throw error;
+    return { label, count: count || 0 };
+  }));
+  return results.filter(row => row.count > 0);
+}
+
+// 役職は誤入力による給与・勤怠の誤解釈を避けるため、実施者、理由、管理者再認証、確認語を必須にする。
+app.post('/api/admin/staff/role', adminAuth, async (req, res) => {
+  const action = await validateStaffRoleChange(req, res);
+  if (!action) return;
+  const { data: staff, error } = await findStaffByUid(action.lineUid);
+  if (error || !staff) return res.status(404).json({ success: false, error: '対象スタッフが見つかりません。' });
+  if (staff.role === action.newRole) return res.json({ success: true, unchanged: true });
+  const { error: updateError } = await supabase.from('users').update({ role: action.newRole }).eq('line_uid', action.lineUid);
+  if (updateError) return res.status(500).json({ success: false, error: '役職を変更できませんでした。' });
+  await writeStaffAdministrationAuditLog({
+    lineUid: action.lineUid,
+    staffName: staff.name,
+    action: 'staff_role_change',
+    reason: `${action.reason}（${staff.role || '役職未設定'} → ${action.newRole}）`,
+    operatorName: action.operatorName,
+    outcome: 'completed',
+    req
+  });
+  return res.json({ success: true, role: action.newRole });
+});
+
+app.post('/api/admin/staff/deactivate', adminAuth, async (req, res) => {
+  const action = await validateStaffAdministrationAction(req, res, '無効化');
+  if (!action) return;
+  const { data: staff, error } = await findStaffByUid(action.lineUid);
+  if (error || !staff) return res.status(404).json({ success: false, error: '対象スタッフが見つかりません。' });
+  const { error: updateError } = await supabase.from('users').update({
+    is_active: false, state: '', deactivated_at: new Date().toISOString(), deactivated_by: action.operatorName, deactivation_reason: action.reason
+  }).eq('line_uid', action.lineUid);
+  if (updateError) return res.status(500).json({ success: false, error: 'スタッフを無効化できませんでした。SQL移行を確認してください。' });
+  await writeStaffAdministrationAuditLog({ lineUid: action.lineUid, staffName: staff.name, action: 'staff_deactivate', reason: action.reason, operatorName: action.operatorName, outcome: 'completed', req });
+  return res.json({ success: true });
+});
+
+app.post('/api/admin/staff/restore', adminAuth, async (req, res) => {
+  const action = await validateStaffAdministrationAction(req, res, '復元');
+  if (!action) return;
+  const { data: staff, error } = await findStaffByUid(action.lineUid);
+  if (error || !staff) return res.status(404).json({ success: false, error: '対象スタッフが見つかりません。' });
+  const { error: updateError } = await supabase.from('users').update({ is_active: true, deactivated_at: null, deactivated_by: null, deactivation_reason: null }).eq('line_uid', action.lineUid);
+  if (updateError) return res.status(500).json({ success: false, error: 'スタッフを復元できませんでした。' });
+  await writeStaffAdministrationAuditLog({ lineUid: action.lineUid, staffName: staff.name, action: 'staff_restore', reason: action.reason, operatorName: action.operatorName, outcome: 'completed', req });
+  return res.json({ success: true });
+});
+
+app.post('/api/admin/staff/permanent-delete', adminAuth, async (req, res) => {
+  const action = await validateStaffAdministrationAction(req, res, '完全削除');
+  if (!action) return;
+  const confirmationName = String((req.body && req.body.confirmationName) || '').trim();
+  const { data: staff, error } = await findStaffByUid(action.lineUid);
+  if (error || !staff) return res.status(404).json({ success: false, error: '対象スタッフが見つかりません。' });
+  if (staff.is_active !== false) return res.status(409).json({ success: false, error: '完全削除の前に、対象スタッフを無効化してください。' });
+  if (!staff.name || confirmationName !== staff.name) return res.status(400).json({ success: false, error: '確認用氏名が対象スタッフの氏名と一致しません。' });
+  let related;
+  try { related = await countStaffRelatedRecords(action.lineUid); } catch (_) { return res.status(500).json({ success: false, error: '関連履歴を確認できませんでした。削除していません。' }); }
+  if (related.length) {
+    await writeStaffAdministrationAuditLog({ lineUid: action.lineUid, staffName: staff.name, action: 'staff_permanent_delete', reason: action.reason, operatorName: action.operatorName, outcome: 'rejected_related_history', req });
+    return res.status(409).json({ success: false, error: `履歴があるため完全削除できません。無効化のまま保管してください（${related.map(row => `${row.label}${row.count}件`).join('、')}）。` });
+  }
+  const { data: expenseSettings } = await supabase.from('expense_settings').select('id').eq('alert_line_uid', action.lineUid).limit(1);
+  if (expenseSettings && expenseSettings.length) return res.status(409).json({ success: false, error: '経費アラート通知先に設定されています。通知先を変更してから削除してください。' });
+  const { error: deleteError } = await supabase.from('users').delete().eq('line_uid', action.lineUid);
+  if (deleteError) return res.status(500).json({ success: false, error: 'スタッフを完全削除できませんでした。' });
+  await writeStaffAdministrationAuditLog({ lineUid: action.lineUid, staffName: staff.name, action: 'staff_permanent_delete', reason: action.reason, operatorName: action.operatorName, outcome: 'completed', req });
+  return res.json({ success: true });
 });
 
 // 時給更新

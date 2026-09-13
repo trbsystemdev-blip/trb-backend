@@ -3,6 +3,7 @@ const cors = require('cors');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { format } = require('date-fns');
 const { toZonedTime } = require('date-fns-tz');
 const { createClient } = require('@supabase/supabase-js');
@@ -31,7 +32,13 @@ app.use(cors({
   methods: ['GET', 'POST', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-password']
 }));
-app.use(express.json());
+// LINEの署名はJSONに変換する前の生バイト列で検証する。既存のWebhookも含め、
+// ルートごとの動作を変えずにrawBodyだけを保持する。
+app.use(express.json({
+  verify: (req, res, buffer) => {
+    req.rawBody = Buffer.from(buffer);
+  }
+}));
 app.use(express.text({ type: 'text/plain' }));
 
 // text/plainで送られたJSONをパースするミドルウェア
@@ -75,6 +82,8 @@ const TRANSPORT_FEE = 500;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY; // Service Role Key推奨
 const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+const TRB_STAFF_LINE_CHANNEL_ACCESS_TOKEN = process.env.TRB_STAFF_LINE_CHANNEL_ACCESS_TOKEN;
+const TRB_STAFF_LINE_CHANNEL_SECRET = process.env.TRB_STAFF_LINE_CHANNEL_SECRET;
 const BANK_INFO_ENCRYPTION_KEY = process.env.BANK_INFO_ENCRYPTION_KEY;
 const LINE_LOGIN_CHANNEL_ID = process.env.LINE_LOGIN_CHANNEL_ID;
 const LIFF_ID = process.env.SNS_VIDEO_LIFF_ID;
@@ -1038,29 +1047,102 @@ async function saveReport(uid, data, replyToken) {
 }
 
 // --- LINE 送信ユーティリティ ---
-async function pushToUser(uid, message) {
+async function pushWithAccessToken(uid, message, accessToken, logLabel = 'pushToUser') {
+  if (!accessToken) {
+    console.error(`${logLabel} error: LINE channel access token is not configured`);
+    return false;
+  }
   try {
     await axios.post('https://api.line.me/v2/bot/message/push', {
       to: uid,
       messages: [{ type: 'text', text: message }]
-    }, { headers: { 'Authorization': `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}` } });
+    }, { headers: { 'Authorization': `Bearer ${accessToken}` } });
     return true;
   } catch (err) {
-    console.error('pushToUser error:', err.response ? err.response.data : err.message);
+    console.error(`${logLabel} error:`, err.response ? err.response.data : err.message);
     return false;
   }
 }
 
-async function replyToUser(replyToken, message) {
+async function replyWithAccessToken(replyToken, message, accessToken, logLabel = 'replyToUser') {
+  if (!accessToken) {
+    console.error(`${logLabel} error: LINE channel access token is not configured`);
+    return false;
+  }
   const isPush = replyToken && replyToken.startsWith('U');
   const url = isPush ? 'https://api.line.me/v2/bot/message/push' : 'https://api.line.me/v2/bot/message/reply';
   const payload = isPush ? { to: replyToken, messages: [{ type: 'text', text: message }] } : { replyToken: replyToken, messages: [{ type: 'text', text: message }] };
 
   try {
-    await axios.post(url, payload, { headers: { 'Authorization': `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}` } });
+    await axios.post(url, payload, { headers: { 'Authorization': `Bearer ${accessToken}` } });
+    return true;
   } catch (err) {
-    console.error('replyToUser error:', err.response ? err.response.data : err.message);
+    console.error(`${logLabel} error:`, err.response ? err.response.data : err.message);
+    return false;
   }
+}
+
+async function pushToUser(uid, message) {
+  return pushWithAccessToken(uid, message, LINE_CHANNEL_ACCESS_TOKEN, 'pushToUser');
+}
+
+async function replyToUser(replyToken, message) {
+  return replyWithAccessToken(replyToken, message, LINE_CHANNEL_ACCESS_TOKEN, 'replyToUser');
+}
+
+async function replyToStaffSnsUser(replyToken, message) {
+  return replyWithAccessToken(replyToken, message, TRB_STAFF_LINE_CHANNEL_ACCESS_TOKEN, 'replyToStaffSnsUser');
+}
+
+function verifyLineWebhookSignature(rawBody, signature, channelSecret) {
+  if (!Buffer.isBuffer(rawBody) || !signature || !channelSecret) return false;
+  const expected = crypto.createHmac('sha256', channelSecret).update(rawBody).digest('base64');
+  const expectedBuffer = Buffer.from(expected, 'utf8');
+  const receivedBuffer = Buffer.from(String(signature), 'utf8');
+  return expectedBuffer.length === receivedBuffer.length && crypto.timingSafeEqual(expectedBuffer, receivedBuffer);
+}
+
+async function sendStaffSnsConsentGuide(replyToken, preface = '') {
+  if (!LINE_LOGIN_CHANNEL_ID || !LIFF_ID || !SNS_VIDEO_CONSENT_LIFF_URL) {
+    await replyToStaffSnsUser(replyToken, '参加同意の案内は現在準備中です。恐れ入りますが、管理者へご連絡ください。');
+    return;
+  }
+  const intro = preface ? `${preface}\n\n` : '';
+  await replyToStaffSnsUser(replyToken, `${intro}【SNS動画施策｜参加同意】\n内容の確認と同意は、以下の専用画面から行えます。\n\n${SNS_VIDEO_CONSENT_LIFF_URL}\n\n同意後、振込先を登録する場合は「口座登録」と送信してください。口座情報をこのLINEトークへ送信しないでください。`);
+}
+
+async function sendStaffSnsBankGuide(replyToken) {
+  if (!BANK_INFO_ENCRYPTION_KEY || String(BANK_INFO_ENCRYPTION_KEY).length < 32 || !LINE_LOGIN_CHANNEL_ID || !LIFF_ID || !SNS_VIDEO_LIFF_URL) {
+    await replyToStaffSnsUser(replyToken, '口座登録の受付準備中です。恐れ入りますが、管理者へご連絡ください。');
+    return;
+  }
+  await replyToStaffSnsUser(replyToken, `【SNS動画施策｜振込先口座登録】\n以下の専用フォームを開いて入力してください。口座情報は、このLINEトークには送信しないでください。\n\n${SNS_VIDEO_LIFF_URL}`);
+}
+
+// STAFFアカウントはSNS動画施策の窓口だけに限定する。勤怠・経費・シフト・日報の状態や
+// 登録データをこのアカウントから作成しないため、既存アカウントの勤怠フローへは渡さない。
+async function handleStaffSnsTextMessage(uid, text, replyToken) {
+  if (['参加同意', '参加同意内容', 'SNS動画施策', 'SNS動画施策の同意'].includes(text)) {
+    await sendStaffSnsConsentGuide(replyToken);
+    return;
+  }
+  if (/^同意します[。！!]?$/u.test(text)) {
+    await sendStaffSnsConsentGuide(replyToken, 'ありがとうございます。本人確認を伴う記録のため、同意は専用画面から受け付けています。画面内の同意ボタンを押して完了してください。');
+    return;
+  }
+  if (text === '口座登録' || text === '振込先登録' || text === '口座情報登録') {
+    await sendStaffSnsBankGuide(replyToken);
+    return;
+  }
+  if (text === 'マニュアル' || text === '使い方') {
+    await replyToStaffSnsUser(replyToken, '【SNS動画施策のご案内】\n参加同意は「参加同意」、振込先口座の登録は「口座登録」と送信してください。\n\nスタッフ用マニュアル：\nhttps://trbsystemdev-blip.github.io/trb-liff/manual.html');
+    return;
+  }
+  if (looksLikeBankInfoMessage(text)) {
+    await replyToStaffSnsUser(replyToken, '安全のため、銀行名・支店名・口座番号・名義カナはこのLINEトークに送信しないでください。\n\n「口座登録」と送信し、専用フォームから入力してください。');
+    return;
+  }
+  await replyToStaffSnsUser(replyToken, 'このアカウントはSNS動画施策の専用窓口です。\n\n参加同意は「参加同意」、振込先登録は「口座登録」、案内の確認は「マニュアル」と送信してください。\n\n勤怠・経費・シフト・日報は、これまで使用している公式LINEから操作してください。');
 }
 
 // --- エンドポイント ---
@@ -1090,6 +1172,39 @@ app.post('/webhook', async (req, res) => {
   } catch (err) {
     console.error('Webhook error:', err);
     res.status(500).send('Error');
+  }
+});
+
+// TRB Bike Tour STAFF（@628wxzwj）専用。既存の/webhookには変更を加えず、
+// STAFFチャネルのシークレットによる署名検証が通ったSNS動画施策イベントだけを受け付ける。
+app.post('/webhook/sns-video-staff', async (req, res) => {
+  if (!TRB_STAFF_LINE_CHANNEL_ACCESS_TOKEN || !TRB_STAFF_LINE_CHANNEL_SECRET) {
+    console.error('STAFF SNS webhook is not configured');
+    return res.status(503).send('STAFF SNS webhook is not configured');
+  }
+  if (!verifyLineWebhookSignature(req.rawBody, req.get('x-line-signature'), TRB_STAFF_LINE_CHANNEL_SECRET)) {
+    console.warn('STAFF SNS webhook signature verification failed');
+    return res.status(401).send('Invalid signature');
+  }
+  try {
+    const events = req.body && req.body.events;
+    if (!Array.isArray(events) || events.length === 0) return res.status(200).send('OK');
+
+    for (const event of events) {
+      const uid = event && event.source && event.source.userId;
+      const replyToken = event && event.replyToken;
+      if (!uid || !replyToken) continue;
+
+      if (event.type === 'follow') {
+        await replyToStaffSnsUser(replyToken, 'TRB Bike Tour STAFFへようこそ。\n\nこのアカウントはSNS動画施策の専用窓口です。参加をご希望の方は「参加同意」と送信してください。\n\n振込先口座は、同意後に「口座登録」と送信して届く専用フォームから登録します。口座情報をLINEトークへ送信しないでください。');
+      } else if (event.type === 'message' && event.message && event.message.type === 'text') {
+        await handleStaffSnsTextMessage(uid, String(event.message.text || '').trim(), replyToken);
+      }
+    }
+    return res.status(200).send('OK');
+  } catch (err) {
+    console.error('STAFF SNS webhook error:', err);
+    return res.status(500).send('Error');
   }
 });
 

@@ -191,6 +191,14 @@ async function getPreferredLineAccessToken(uid) {
   return getLineChannelConfig(user ? user.preferredLineChannel : 'legacy').accessToken;
 }
 
+function isGuideRole(user) {
+  return !!user && user.role === 'ガイド';
+}
+
+async function replyGuideAttendanceUnavailable(replyToken) {
+  await replyToUser(replyToken, 'ガイドは打刻・出勤申告・退勤申告を利用できません。勤怠が必要な場合は管理者へご連絡ください。');
+}
+
 // --- 勤怠打刻ロジック ---
 // 出勤：切り上げ（遅刻側負担）例 08:46 → 09:00
 // 退勤：切り上げ（スタッフ有利）例 17:14 → 17:30
@@ -228,6 +236,10 @@ async function handleLocation(uid, lat, lng, replyToken) {
     const user = await getUserInfo(uid);
     if (user && user.isActive === false) {
       await replyToUser(replyToken, 'このスタッフ登録は無効化されています。勤務を再開する場合は管理者へご連絡ください。');
+      return;
+    }
+    if (isGuideRole(user)) {
+      await replyGuideAttendanceUnavailable(replyToken);
       return;
     }
     const gps = `${lat},${lng}`;
@@ -869,6 +881,10 @@ async function handleTextMessage(uid, text, replyToken, messageId = null) {
   }
 
   if (text === '打刻') {
+    if (isGuideRole(user)) {
+      await replyGuideAttendanceUnavailable(replyToken);
+      return;
+    }
     await replyToUser(replyToken, '📍 位置情報を送信して打刻してください。\n\n画面下の「+」ボタン → 「位置情報」をタップしてください。');
     return;
   }
@@ -940,6 +956,11 @@ async function handleRegisterRole(uid, text, replyToken) {
 async function handleClockInRequest(uid, timeStr, replyToken, reason = '') {
   await ensureUserExists(uid);
   const user = await getUserInfo(uid);
+  if (isGuideRole(user)) {
+    await setUserState(uid, '');
+    await replyGuideAttendanceUnavailable(replyToken);
+    return;
+  }
   const record = await findTodayAttendance(uid);
 
   if (record && record.reserve_only) {
@@ -1004,6 +1025,11 @@ async function handleClockInRequest(uid, timeStr, replyToken, reason = '') {
 // --- 退勤後申告フロー ---
 async function handleClockOutRequest(uid, timeStr, replyToken, reason = '') {
   const user = await getUserInfo(uid);
+  if (isGuideRole(user)) {
+    await setUserState(uid, '');
+    await replyGuideAttendanceUnavailable(replyToken);
+    return;
+  }
   const record = await findTodayAttendance(uid);
   
   if (!record) {
@@ -1400,6 +1426,8 @@ app.post('/api/action', async (req, res) => {
   if (action === 'saveShifts') {
     const user = await getUserInfo(lineUid);
     if (!user) return res.json({ success: false, error: 'User not found' });
+    if (user.isActive === false) return res.json({ success: false, error: 'このスタッフ登録は無効化されています。シフト希望は送信できません。' });
+    if (isGuideRole(user)) return res.json({ success: false, error: 'ガイドはシフト希望を利用できません。シフト希望はドライバー役職の方が提出してください。' });
     if (!Array.isArray(entries) || entries.length === 0) {
       return res.json({ success: false, error: 'シフト希望を1件以上指定してください。' });
     }

@@ -10,6 +10,19 @@ const { toZonedTime } = require('date-fns-tz');
 const { createClient } = require('@supabase/supabase-js');
 const { buildShiftSubmissionNotification } = require('../lib/shiftSubmissionNotification');
 const {
+  GUIDE_TOUR_MINUTES,
+  isGuideRoleName,
+  calcWorkForRole,
+  resolveTransportFee,
+  normalizeTransportFeeInput,
+  normalizeTourCountInput,
+  normalizeReviewCountInput,
+  normalizeYmInput,
+  calcDayPay,
+  calcReviewBonus,
+  formatWorkHours
+} = require('../lib/attendancePay');
+const {
   BANK_ACCOUNT_STEPS,
   encryptObject,
   decryptObject,
@@ -143,6 +156,7 @@ async function getUserInfo(uid) {
       isActive: data.is_active !== false,
       preferredLineChannel: data.preferred_line_channel === 'staff' ? 'staff' : 'legacy',
       hourlyWage: data.hourly_wage || 0,
+      transportFee: Number.isInteger(data.transport_fee) ? data.transport_fee : null,
       state: data.state || '',
       stateData: data.state_data || {}
     };
@@ -192,11 +206,30 @@ async function getPreferredLineAccessToken(uid) {
 }
 
 function isGuideRole(user) {
-  return !!user && user.role === 'ガイド';
+  return !!user && isGuideRoleName(user.role);
 }
 
-async function replyGuideAttendanceUnavailable(replyToken) {
-  await replyToUser(replyToken, 'ガイドは打刻・出勤申告・退勤申告を利用できません。勤怠が必要な場合は管理者へご連絡ください。');
+// 管理者操作で使う：対象スタッフの役職を取得する。
+async function getRoleByUid(uid) {
+  const { data } = await supabase.from('users').select('role').eq('line_uid', uid).single();
+  return data ? data.role : null;
+}
+
+// 見なし時刻（HH:mm）から、役職ごとの支給対象時間を計算する。
+// ガイドは「1ツアー＝4時間」。管理者がツアー数を確定済み（tour_count_manual）ならそれを優先する。
+function calcRecordWork(role, dateStr, inTime, outTime, rec = {}) {
+  const inDate = new Date(`${dateStr}T${inTime}:00+09:00`);
+  const outDate = new Date(`${dateStr}T${outTime}:00+09:00`);
+  const spanMinutes = Math.round((outDate - inDate) / 60000);
+  const manualTourCount = rec.tour_count_manual === true && Number.isInteger(rec.tour_count) ? rec.tour_count : null;
+  const work = calcWorkForRole({ role, spanMinutes, manualTourCount, calcWorkMin });
+  return { ...work, spanMinutes };
+}
+
+function workUpdateFields(work) {
+  const fields = { work_minutes: work.workMinutes };
+  if (work.tourCount !== null) fields.tour_count = work.tourCount;
+  return fields;
 }
 
 // --- 勤怠打刻ロジック ---
@@ -238,10 +271,6 @@ async function handleLocation(uid, lat, lng, replyToken) {
       await replyToUser(replyToken, 'このスタッフ登録は無効化されています。勤務を再開する場合は管理者へご連絡ください。');
       return;
     }
-    if (isGuideRole(user)) {
-      await replyGuideAttendanceUnavailable(replyToken);
-      return;
-    }
     const gps = `${lat},${lng}`;
     const now = toZonedTime(new Date(), 'Asia/Tokyo');
     const todayStr = format(now, 'yyyy-MM-dd');
@@ -252,6 +281,7 @@ async function handleLocation(uid, lat, lng, replyToken) {
       const roundedIn = roundTime(now, true);
       const timeStr = format(roundedIn, 'HH:mm');
       const actualStr = format(now, 'HH:mm');
+      const transportFee = resolveTransportFee(user.transportFee);
 
       const { error } = await supabase
         .from('attendance')
@@ -261,7 +291,7 @@ async function handleLocation(uid, lat, lng, replyToken) {
           clock_in: timeStr,
           clock_in_raw: actualStr,
           break_minutes: BREAK_MINUTES,
-          transportation: TRANSPORT_FEE,
+          transportation: transportFee,
           gps: gps
         }]);
       
@@ -269,7 +299,8 @@ async function handleLocation(uid, lat, lng, replyToken) {
 
       let msg = `《出勤》${user.name}さん\n打刻時刻：${actualStr}`;
       if (actualStr !== timeStr) msg += `\n見なし時刻：${timeStr}（前後${ROUND_MINUTES}分見なし）`;
-      msg += `\n交通費：${TRANSPORT_FEE}円 ✅`;
+      msg += `\n交通費：${transportFee.toLocaleString()}円 ✅`;
+      if (isGuideRole(user)) msg += `\n※ガイドは1ツアー＝4時間で計算します（退勤時に自動判定）。`;
       await replyToUser(replyToken, msg);
 
     } else if (record.reserve_only) {
@@ -286,38 +317,48 @@ async function handleLocation(uid, lat, lng, replyToken) {
       let workMin = 0;
       let pay = 0;
       let totalMin = 0;
+      let tourCount = null;
 
       if (inTime) {
-        const inDate = new Date(`${todayStr}T${inTime}:00+09:00`);
-        const outDate = new Date(`${todayStr}T${timeStr}:00+09:00`);
-        totalMin = Math.round((outDate - inDate) / 60000);
-        workMin = calcWorkMin(totalMin);
+        const work = calcRecordWork(user.role, todayStr, inTime, timeStr, record);
+        totalMin = work.spanMinutes;
+        workMin = work.workMinutes;
+        tourCount = work.tourCount;
 
-        const hourlyWage = user.hourlyWage || 0;
-        const basePay = Math.round((workMin / 60) * hourlyWage);
-        const penalty = record.penalty || 0;
-        const rainAllowance = record.rain_allowance || 0;
-        const transport = record.transportation || TRANSPORT_FEE;
-        pay = basePay + penalty + rainAllowance + transport;
+        const transport = Number.isInteger(record.transportation) ? record.transportation : TRANSPORT_FEE;
+        pay = calcDayPay({
+          workMinutes: workMin,
+          hourlyWage: user.hourlyWage,
+          penalty: record.penalty,
+          rainAllowance: record.rain_allowance,
+          transportation: transport
+        }).dayPay;
       }
 
+      const clockOutUpdate = {
+        clock_out: timeStr,
+        clock_out_raw: actualStr,
+        work_minutes: workMin
+      };
+      if (tourCount !== null) clockOutUpdate.tour_count = tourCount;
       const { error } = await supabase
         .from('attendance')
-        .update({
-          clock_out: timeStr,
-          clock_out_raw: actualStr,
-          work_minutes: workMin
-        })
+        .update(clockOutUpdate)
         .eq('id', record.id);
         
       if (error) console.error('Clock out error:', error);
 
       const workH = Math.floor(workMin / 60);
       const workM = workMin % 60;
-      const breakNote = totalMin > BREAK_THRESHOLD_MINUTES ? '（休憩１時間自動控除）' : '（休憩控除なし）';
       let msg = `《退勤》${user.name}さん\n打刻時刻：${actualStr}`;
       if (actualStr !== timeStr) msg += `\n見なし時刻：${timeStr}（切り捨て）`;
-      msg += `\n実労働：${workH}時間${workM}分${breakNote}`;
+      if (tourCount !== null) {
+        msg += `\nツアー：${tourCount}本（1ツアー＝4時間）\n支給対象：${workH}時間${workM}分`;
+        msg += `\n※ツアー数が違う場合は管理者へご連絡ください。`;
+      } else {
+        const breakNote = totalMin > BREAK_THRESHOLD_MINUTES ? '（休憩１時間自動控除）' : '（休憩控除なし）';
+        msg += `\n実労働：${workH}時間${workM}分${breakNote}`;
+      }
       if (user.hourlyWage > 0) msg += `\n本日の給与目安：${pay.toLocaleString()}円`;
       msg += `\n\n退勤しました。「日報」ボタンから日報を入力してください。`;
       await replyToUser(replyToken, msg);
@@ -881,10 +922,6 @@ async function handleTextMessage(uid, text, replyToken, messageId = null) {
   }
 
   if (text === '打刻') {
-    if (isGuideRole(user)) {
-      await replyGuideAttendanceUnavailable(replyToken);
-      return;
-    }
     await replyToUser(replyToken, '📍 位置情報を送信して打刻してください。\n\n画面下の「+」ボタン → 「位置情報」をタップしてください。');
     return;
   }
@@ -956,11 +993,6 @@ async function handleRegisterRole(uid, text, replyToken) {
 async function handleClockInRequest(uid, timeStr, replyToken, reason = '') {
   await ensureUserExists(uid);
   const user = await getUserInfo(uid);
-  if (isGuideRole(user)) {
-    await setUserState(uid, '');
-    await replyGuideAttendanceUnavailable(replyToken);
-    return;
-  }
   const record = await findTodayAttendance(uid);
 
   if (record && record.reserve_only) {
@@ -1009,7 +1041,7 @@ async function handleClockInRequest(uid, timeStr, replyToken, reason = '') {
           pending_clock_in: timeStr,
           pending_clock_in_reason: normalizedReason,
           break_minutes: BREAK_MINUTES,
-        transportation: TRANSPORT_FEE
+        transportation: resolveTransportFee(user ? user.transportFee : null)
       }]);
     if (error) {
       console.error('handleClockInRequest insert error:', error);
@@ -1024,12 +1056,6 @@ async function handleClockInRequest(uid, timeStr, replyToken, reason = '') {
 
 // --- 退勤後申告フロー ---
 async function handleClockOutRequest(uid, timeStr, replyToken, reason = '') {
-  const user = await getUserInfo(uid);
-  if (isGuideRole(user)) {
-    await setUserState(uid, '');
-    await replyGuideAttendanceUnavailable(replyToken);
-    return;
-  }
   const record = await findTodayAttendance(uid);
   
   if (!record) {
@@ -1338,11 +1364,15 @@ app.get('/api/liff', async (req, res) => {
       records = monthRes.map(r => {
         const reserveOnly = r.reserve_only === true;
         const wMin = r.work_minutes || 0;
-        const penalty = r.penalty || 0;
-        const rain = r.rain_allowance || 0;
-        const transport = reserveOnly ? 0 : (r.transportation || 0);
-        const basePay = Math.round((wMin / 60) * user.hourlyWage);
-        const dayPay = basePay + penalty + rain + transport;
+        const { penalty, rain, transport, dayPay } = calcDayPay({
+          workMinutes: wMin,
+          hourlyWage: user.hourlyWage,
+          penalty: r.penalty,
+          rainAllowance: r.rain_allowance,
+          transportation: r.transportation,
+          reserveOnly
+        });
+        const tourCount = isGuideRole(user) && Number.isInteger(r.tour_count) ? r.tour_count : null;
 
         totalWorkMin += wMin;
         totalPay += dayPay;
@@ -1353,7 +1383,8 @@ app.get('/api/liff', async (req, res) => {
           clockIn: r.clock_in ? r.clock_in.substring(0, 5) : null,
           clockOut: r.clock_out ? r.clock_out.substring(0, 5) : null,
           workMin: wMin,
-          workHours: reserveOnly ? 'リザーブのみ' : ((wMin !== null && wMin !== undefined && wMin > 0) ? `${Math.floor(wMin/60)}h${wMin%60}m` : '-'),
+          workHours: reserveOnly ? 'リザーブのみ' : formatWorkHours(wMin, tourCount),
+          tourCount: tourCount,
           reserveOnly: reserveOnly,
           penalty: penalty,
           rain: rain,
@@ -1379,6 +1410,21 @@ app.get('/api/liff', async (req, res) => {
         workMin: todayRes.work_minutes || 0,
         reserveOnly: todayRes.reserve_only === true
       };
+    }
+
+    // ガイドの口コミ加算（月ごとに管理者が件数を入力）
+    let reviewCount = 0;
+    let reviewBonus = 0;
+    if (isGuideRole(user)) {
+      const { data: reviewRow } = await supabase
+        .from('guide_review_counts')
+        .select('review_count')
+        .eq('line_uid', lineUid)
+        .eq('ym', `${year}-${month}`)
+        .maybeSingle();
+      reviewCount = reviewRow ? (reviewRow.review_count || 0) : 0;
+      reviewBonus = calcReviewBonus(reviewCount);
+      totalPay += reviewBonus;
     }
 
     const { data: shiftRes } = await supabase
@@ -1409,6 +1455,8 @@ app.get('/api/liff', async (req, res) => {
         workDays: workDays,
         totalWorkHours: `${Math.floor(totalWorkMin/60)}時間${totalWorkMin%60}分`,
         totalPay: totalPay,
+        reviewCount: reviewCount,
+        reviewBonus: reviewBonus,
         breakMinutes: BREAK_MINUTES
       },
       records: records,
@@ -1427,7 +1475,6 @@ app.post('/api/action', async (req, res) => {
     const user = await getUserInfo(lineUid);
     if (!user) return res.json({ success: false, error: 'User not found' });
     if (user.isActive === false) return res.json({ success: false, error: 'このスタッフ登録は無効化されています。シフト希望は送信できません。' });
-    if (isGuideRole(user)) return res.json({ success: false, error: 'ガイドはシフト希望を利用できません。シフト希望はドライバー役職の方が提出してください。' });
     if (!Array.isArray(entries) || entries.length === 0) {
       return res.json({ success: false, error: 'シフト希望を1件以上指定してください。' });
     }
@@ -1672,7 +1719,7 @@ app.post('/api/sns-video/liff-account', requireSnsVideoFormOrigin, async (req, r
 
 // --- 管理者向けAPIエンドポイント ---
 // 簡易パスワード認証ミドルウェア
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'trb-admin-2024';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD; // HANDOFF: fixed fallback omitted; not a deployment patch.
 function getConfiguredAdminPassword() {
   const configuredPassword = process.env.ADMIN_PASSWORD;
   if (typeof configuredPassword !== 'string') return null;
@@ -2034,6 +2081,48 @@ app.post('/api/admin/updateWage', adminAuth, async (req, res) => {
 });
 
 // 勤怠一覧取得（月指定）
+// 人ごとの基本交通費を更新（空欄で未設定＝従来の一律額）
+app.post('/api/admin/updateTransportFee', adminAuth, async (req, res) => {
+  const { lineUid, transportFee } = req.body;
+  if (!lineUid) return res.json({ success: false, error: 'パラメータ不足' });
+  const parsed = normalizeTransportFeeInput(transportFee, { allowEmpty: true });
+  if (!parsed.ok) return res.json({ success: false, error: parsed.error });
+  const { error } = await supabase
+    .from('users')
+    .update({ transport_fee: parsed.value })
+    .eq('line_uid', lineUid);
+  if (error) return res.json({ success: false, error: error.message });
+  return res.json({ success: true, transportFee: parsed.value });
+});
+
+// ガイドの口コミ件数（月ごと）を取得
+app.get('/api/admin/review-counts', adminAuth, async (req, res) => {
+  const ym = normalizeYmInput(req.query.ym);
+  if (!ym) return res.json({ success: false, error: 'ym is required (format: 2026-06 or 202606)' });
+  const { data, error } = await supabase
+    .from('guide_review_counts')
+    .select('line_uid, ym, review_count, updated_at')
+    .eq('ym', ym);
+  if (error) return res.json({ success: false, error: error.message });
+  return res.json({ success: true, ym, counts: data || [] });
+});
+
+// ガイドの口コミ件数（月ごと）を保存。1件あたりの加算額はlib/attendancePay.jsのREVIEW_BONUS_YEN。
+app.post('/api/admin/review-counts', adminAuth, async (req, res) => {
+  const { lineUid, ym: rawYm, reviewCount } = req.body;
+  const ym = normalizeYmInput(rawYm);
+  if (!lineUid || !ym) return res.json({ success: false, error: 'パラメータ不足' });
+  const parsed = normalizeReviewCountInput(reviewCount);
+  if (!parsed.ok) return res.json({ success: false, error: parsed.error });
+  const role = await getRoleByUid(lineUid);
+  if (!isGuideRoleName(role)) return res.json({ success: false, error: '口コミ件数はガイドだけに入力できます。' });
+  const { error } = await supabase
+    .from('guide_review_counts')
+    .upsert({ line_uid: lineUid, ym, review_count: parsed.value, updated_at: new Date().toISOString() }, { onConflict: 'line_uid,ym' });
+  if (error) return res.json({ success: false, error: error.message });
+  return res.json({ success: true, reviewCount: parsed.value, reviewBonus: calcReviewBonus(parsed.value) });
+});
+
 app.get('/api/admin/attendance', adminAuth, async (req, res) => {
   const { ym } = req.query;
   const parsed = parseYm(ym);
@@ -2057,11 +2146,16 @@ app.get('/api/admin/attendance', adminAuth, async (req, res) => {
     const reserveOnly = r.reserve_only === true;
     const wMin = r.work_minutes || 0;
     const hourlyWage = u.hourly_wage || 0;
-    const basePay = Math.round((wMin / 60) * hourlyWage);
-    const penalty = r.penalty || 0;
-    const rain = r.rain_allowance || 0;
-    const transport = reserveOnly ? 0 : (r.transportation || 0);
-    const dayPay = basePay + penalty + rain + transport;
+    const { basePay, penalty, rain, transport, dayPay } = calcDayPay({
+      workMinutes: wMin,
+      hourlyWage,
+      penalty: r.penalty,
+      rainAllowance: r.rain_allowance,
+      transportation: r.transportation,
+      reserveOnly
+    });
+    const isGuide = isGuideRoleName(u.role);
+    const tourCount = isGuide && Number.isInteger(r.tour_count) ? r.tour_count : null;
     return {
       id: r.id,
       date: r.date,
@@ -2071,7 +2165,11 @@ app.get('/api/admin/attendance', adminAuth, async (req, res) => {
       clockIn: r.clock_in ? r.clock_in.substring(0, 5) : '-',
       clockOut: r.clock_out ? r.clock_out.substring(0, 5) : '-',
       workMin: wMin,
-      workHours: reserveOnly ? 'リザーブのみ' : (wMin ? `${Math.floor(wMin/60)}h${wMin%60}m` : '-'),
+      workHours: reserveOnly ? 'リザーブのみ' : formatWorkHours(wMin, tourCount),
+      isGuide: isGuide,
+      tourCount: tourCount,
+      tourCountManual: r.tour_count_manual === true,
+      transportRaw: Number.isInteger(r.transportation) ? r.transportation : 0,
       reserveOnly: reserveOnly,
       hourlyWage: hourlyWage,
       basePay: basePay,
@@ -2164,38 +2262,63 @@ app.get('/api/admin/monthly-summary', adminAuth, async (req, res) => {
   const userMap = {};
   if (usersData) usersData.forEach(u => { userMap[u.line_uid] = u; });
 
+  const { data: reviewData, error: reviewError } = await supabase
+    .from('guide_review_counts')
+    .select('line_uid, review_count')
+    .eq('ym', `${year}-${month}`);
+  if (reviewError) return res.json({ success: false, error: `口コミ件数を取得できませんでした：${reviewError.message}` });
+
   const summary = {};
-  (attData || []).forEach(r => {
-    const uid = r.line_uid;
+  const ensureSummary = (uid) => {
     if (!summary[uid]) {
       const u = userMap[uid] || {};
       summary[uid] = {
         lineUid: uid,
         name: u.name || uid,
         role: u.role || '',
+        isGuide: isGuideRoleName(u.role),
         hourlyWage: u.hourly_wage || 0,
         workDays: 0,
         totalWorkMin: 0,
+        totalTours: 0,
         totalBasePay: 0,
         totalPenalty: 0,
         totalRain: 0,
         totalTransport: 0,
+        reviewCount: 0,
+        reviewBonus: 0,
         totalPay: 0
       };
     }
-    const s = summary[uid];
+    return summary[uid];
+  };
+  (attData || []).forEach(r => {
+    const s = ensureSummary(r.line_uid);
     const wMin = r.work_minutes || 0;
-    const basePay = Math.round((wMin / 60) * s.hourlyWage);
-    const penalty = r.penalty || 0;
-    const rain = r.rain_allowance || 0;
-    const transport = r.reserve_only ? 0 : (r.transportation || 0);
+    const { basePay, penalty, rain, transport, dayPay } = calcDayPay({
+      workMinutes: wMin,
+      hourlyWage: s.hourlyWage,
+      penalty: r.penalty,
+      rainAllowance: r.rain_allowance,
+      transportation: r.transportation,
+      reserveOnly: r.reserve_only === true
+    });
     if (r.clock_in && !r.reserve_only) s.workDays++;
+    if (s.isGuide && Number.isInteger(r.tour_count)) s.totalTours += r.tour_count;
     s.totalWorkMin += wMin;
     s.totalBasePay += basePay;
     s.totalPenalty += penalty;
     s.totalRain += rain;
     s.totalTransport += transport;
-    s.totalPay += basePay + penalty + rain + transport;
+    s.totalPay += dayPay;
+  });
+  // 口コミ加算：その月に勤怠が無いガイドでも件数があれば集計に出す
+  (reviewData || []).forEach(row => {
+    if (!isGuideRoleName((userMap[row.line_uid] || {}).role)) return;
+    const s = ensureSummary(row.line_uid);
+    s.reviewCount = row.review_count || 0;
+    s.reviewBonus = calcReviewBonus(s.reviewCount);
+    s.totalPay += s.reviewBonus;
   });
 
   const result = Object.values(summary).map(s => ({
@@ -2408,13 +2531,7 @@ app.post('/api/admin/approveClockIn', adminAuth, async (req, res) => {
   const clockInStr = format(toZonedTime(roundedIn, TZ), 'HH:mm');
 
   // work_minutesは退勤も揃っている場合のみ計算
-  let workMin = 0;
   const outTime = rec.clock_out ? rec.clock_out.substring(0, 5) : null;
-  if (outTime) {
-    const outDate = new Date(`${rec.date}T${outTime}:00+09:00`);
-    const totalMin = Math.round((outDate - roundedIn) / 60000);
-    workMin = calcWorkMin(totalMin);
-  }
 
   const updateData = {
     clock_in: clockInStr,
@@ -2422,7 +2539,10 @@ app.post('/api/admin/approveClockIn', adminAuth, async (req, res) => {
     pending_clock_in: null,
     pending_clock_in_reason: null
   };
-  if (outTime) updateData.work_minutes = workMin;
+  if (outTime) {
+    const role = await getRoleByUid(rec.line_uid);
+    Object.assign(updateData, workUpdateFields(calcRecordWork(role, rec.date, clockInStr, outTime, rec)));
+  }
 
   const { error } = await supabase
     .from('attendance')
@@ -2475,19 +2595,17 @@ app.post('/api/admin/approveClockOut', adminAuth, async (req, res) => {
 
   const inTime = rec.clock_in ? rec.clock_in.substring(0, 5) : null;
   const outTime = rec.pending_clock_out;
-  let workMin = 0;
+  let workFields = { work_minutes: 0 };
   if (inTime && outTime) {
-    const inDate = new Date(`${rec.date}T${inTime}:00+09:00`);
-    const outDate = new Date(`${rec.date}T${outTime}:00+09:00`);
-    const totalMin = Math.round((outDate - inDate) / 60000);
-    workMin = calcWorkMin(totalMin);
+    const role = await getRoleByUid(rec.line_uid);
+    workFields = workUpdateFields(calcRecordWork(role, rec.date, inTime, outTime, rec));
   }
 
   const { error } = await supabase
     .from('attendance')
     .update({
       clock_out: outTime,
-      work_minutes: workMin,
+      ...workFields,
       pending_clock_out: null,
       pending_clock_out_reason: null,
       pending_reason: null
@@ -2499,14 +2617,18 @@ app.post('/api/admin/approveClockOut', adminAuth, async (req, res) => {
   try {
     const { data: user } = await supabase.from('users').select('name').eq('line_uid', rec.line_uid).single();
     const name = user ? user.name : rec.line_uid;
+    const workMin = workFields.work_minutes;
     const workH = Math.floor(workMin / 60);
     const workM = workMin % 60;
+    const workLine = workFields.tour_count !== undefined
+      ? `ツアー：${workFields.tour_count}本（1ツアー＝4時間）\n支給対象：${workH}時間${workM}分`
+      : `実労働：${workH}時間${workM}分（休憩1時間自動控除）`;
     await pushToUser(rec.line_uid, `【退勤承認】${name}さん
 退勤時刻：${outTime}（管理者承認済）
-実労働：${workH}時間${workM}分（休憩1時間自動控除）`);
+${workLine}`);
   } catch(e) {}
 
-  return res.json({ success: true, workMin });
+  return res.json({ success: true, workMin: workFields.work_minutes });
 });
 
 // 退勤後申告を却下
@@ -2544,6 +2666,10 @@ app.post('/api/admin/recalculate', adminAuth, async (req, res) => {
     .lte('date', endDate);
   if (error) return res.json({ success: false, error: error.message });
 
+  const { data: roleRows } = await supabase.from('users').select('line_uid, role');
+  const roleMap = {};
+  (roleRows || []).forEach(u => { roleMap[u.line_uid] = u.role; });
+
   let updated = 0;
   for (const r of (attData || [])) {
     if (!r.clock_in || !r.clock_out) continue;
@@ -2556,8 +2682,11 @@ app.post('/api/admin/recalculate', adminAuth, async (req, res) => {
     const roundedIn = roundTime(inDate, true);
     const roundedOut = roundTime(outDate, false);
     const totalMin = Math.round((roundedOut - roundedIn) / 60000);
-    const workMin = calcWorkMin(totalMin);
-    await supabase.from('attendance').update({ work_minutes: workMin }).eq('id', r.id);
+    const role = roleMap[r.line_uid];
+    // ガイドは1ツアー＝4時間。管理者がツアー数を確定した日はそのまま維持する。
+    const manualTourCount = r.tour_count_manual === true && Number.isInteger(r.tour_count) ? r.tour_count : null;
+    const work = calcWorkForRole({ role, spanMinutes: totalMin, manualTourCount, calcWorkMin });
+    await supabase.from('attendance').update(workUpdateFields(work)).eq('id', r.id);
     updated++;
   }
 
@@ -2566,7 +2695,7 @@ app.post('/api/admin/recalculate', adminAuth, async (req, res) => {
 
 // 勤怠レコードの出退勤時刻を手修正（管理者操作）
 app.post('/api/admin/updateAttendance', adminAuth, async (req, res) => {
-  const { attendanceId, clockIn, clockOut } = req.body;
+  const { attendanceId, clockIn, clockOut, transportation, tourCount } = req.body;
   if (!attendanceId) return res.json({ success: false, error: 'attendanceId is required' });
 
   // 現在のレコードを取得
@@ -2603,9 +2732,31 @@ app.post('/api/admin/updateAttendance', adminAuth, async (req, res) => {
 
   // リザーブ単独レコードへ勤務時刻を入力した場合は、通常勤務へ戻す。
   // 実際に勤務した日は交通費を通常どおり計上する。
+  const userRow = (await supabase.from('users').select('role, transport_fee').eq('line_uid', rec.line_uid).single()).data || {};
+  const isGuide = isGuideRoleName(userRow.role);
+
   if (rec.reserve_only && (clockIn || clockOut)) {
     updates.reserve_only = false;
-    updates.transportation = TRANSPORT_FEE;
+    updates.transportation = resolveTransportFee(userRow.transport_fee);
+  }
+
+  // その日だけ交通費を直す（行き先で実費が変わる日など）
+  if (transportation !== undefined && transportation !== null && String(transportation).trim() !== '') {
+    const parsedFee = normalizeTransportFeeInput(transportation);
+    if (!parsedFee.ok) return res.json({ success: false, error: parsedFee.error });
+    updates.transportation = parsedFee.value;
+  }
+
+  // ガイドのツアー数を管理者が確定する（自動判定より優先し、再計算でも維持）
+  let manualTourCount = rec.tour_count_manual === true && Number.isInteger(rec.tour_count) ? rec.tour_count : null;
+  if (tourCount !== undefined && tourCount !== null && String(tourCount).trim() !== '') {
+    if (!isGuide) return res.json({ success: false, error: 'ツアー数はガイドの勤怠だけに入力できます。' });
+    const parsedTours = normalizeTourCountInput(tourCount);
+    if (!parsedTours.ok) return res.json({ success: false, error: parsedTours.error });
+    manualTourCount = parsedTours.value;
+    updates.tour_count = manualTourCount;
+    updates.tour_count_manual = true;
+    updates.work_minutes = manualTourCount * GUIDE_TOUR_MINUTES;
   }
 
   // work_minutesを再計算
@@ -2616,9 +2767,12 @@ app.post('/api/admin/updateAttendance', adminAuth, async (req, res) => {
     const outDate = new Date(`${rec.date}T${outTimeStr}:00+09:00`);
     if (!isNaN(inDate) && !isNaN(outDate)) {
       const totalMin = Math.round((outDate - inDate) / 60000);
-      updates.work_minutes = calcWorkMin(totalMin);
+      const work = calcWorkForRole({ role: userRow.role, spanMinutes: totalMin, manualTourCount, calcWorkMin });
+      Object.assign(updates, workUpdateFields(work));
     }
   }
+
+  if (Object.keys(updates).length === 0) return res.json({ success: false, error: '変更する項目がありません。' });
 
   const { error } = await supabase.from('attendance').update(updates).eq('id', attendanceId);
   if (error) return res.json({ success: false, error: error.message });

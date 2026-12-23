@@ -10,9 +10,12 @@ const { toZonedTime } = require('date-fns-tz');
 const { createClient } = require('@supabase/supabase-js');
 const { buildShiftSubmissionNotification } = require('../lib/shiftSubmissionNotification');
 const {
-  GUIDE_TOUR_MINUTES,
   isGuideRoleName,
   calcWorkForRole,
+  guideWorkMinutes,
+  manualGuideBreakdownFromRecord,
+  normalizeNightTourCountInput,
+  normalizeExtraMinutesInput,
   resolveTransportFee,
   normalizeTransportFeeInput,
   normalizeTourCountInput,
@@ -216,20 +219,34 @@ async function getRoleByUid(uid) {
 }
 
 // 見なし時刻（HH:mm）から、役職ごとの支給対象時間を計算する。
-// ガイドは「1ツアー＝4時間」。管理者がツアー数を確定済み（tour_count_manual）ならそれを優先する。
+// ガイドは「昼ツアー×4時間＋ナイト×2時間30分＋ツアー以外の実時間」。
+// 管理者が内訳を確定済み（tour_count_manual）ならそれを優先する。
 function calcRecordWork(role, dateStr, inTime, outTime, rec = {}) {
   const inDate = new Date(`${dateStr}T${inTime}:00+09:00`);
   const outDate = new Date(`${dateStr}T${outTime}:00+09:00`);
   const spanMinutes = Math.round((outDate - inDate) / 60000);
-  const manualTourCount = rec.tour_count_manual === true && Number.isInteger(rec.tour_count) ? rec.tour_count : null;
-  const work = calcWorkForRole({ role, spanMinutes, manualTourCount, calcWorkMin });
+  const work = calcWorkForRole({ role, spanMinutes, inTime, outTime, manual: manualGuideBreakdownFromRecord(rec), calcWorkMin });
   return { ...work, spanMinutes };
 }
 
 function workUpdateFields(work) {
   const fields = { work_minutes: work.workMinutes };
-  if (work.tourCount !== null) fields.tour_count = work.tourCount;
+  if (work.tourCount !== null) {
+    fields.tour_count = work.tourCount;
+    fields.night_tour_count = work.nightTourCount;
+    fields.extra_minutes = work.extraMinutes;
+  }
   return fields;
+}
+
+// 画面表示用：ガイドの内訳（ドライバーはnull）
+function guideBreakdownForDisplay(isGuide, r) {
+  if (!isGuide || !Number.isInteger(r.tour_count)) return null;
+  return {
+    dayTours: r.tour_count,
+    nightTours: Number.isInteger(r.night_tour_count) ? r.night_tour_count : 0,
+    extraMinutes: Number.isInteger(r.extra_minutes) ? r.extra_minutes : 0
+  };
 }
 
 // --- 勤怠打刻ロジック ---
@@ -317,13 +334,12 @@ async function handleLocation(uid, lat, lng, replyToken) {
       let workMin = 0;
       let pay = 0;
       let totalMin = 0;
-      let tourCount = null;
+      let work = null;
 
       if (inTime) {
-        const work = calcRecordWork(user.role, todayStr, inTime, timeStr, record);
+        work = calcRecordWork(user.role, todayStr, inTime, timeStr, record);
         totalMin = work.spanMinutes;
         workMin = work.workMinutes;
-        tourCount = work.tourCount;
 
         const transport = Number.isInteger(record.transportation) ? record.transportation : TRANSPORT_FEE;
         pay = calcDayPay({
@@ -338,9 +354,8 @@ async function handleLocation(uid, lat, lng, replyToken) {
       const clockOutUpdate = {
         clock_out: timeStr,
         clock_out_raw: actualStr,
-        work_minutes: workMin
+        ...(work ? workUpdateFields(work) : { work_minutes: workMin })
       };
-      if (tourCount !== null) clockOutUpdate.tour_count = tourCount;
       const { error } = await supabase
         .from('attendance')
         .update(clockOutUpdate)
@@ -352,9 +367,12 @@ async function handleLocation(uid, lat, lng, replyToken) {
       const workM = workMin % 60;
       let msg = `《退勤》${user.name}さん\n打刻時刻：${actualStr}`;
       if (actualStr !== timeStr) msg += `\n見なし時刻：${timeStr}（切り捨て）`;
-      if (tourCount !== null) {
-        msg += `\nツアー：${tourCount}本（1ツアー＝4時間）\n支給対象：${workH}時間${workM}分`;
-        msg += `\n※ツアー数が違う場合は管理者へご連絡ください。`;
+      if (work && work.tourCount !== null) {
+        msg += `\n昼ツアー：${work.tourCount}本（1回＝4時間）`;
+        if (work.nightTourCount) msg += `\nナイトツアー：${work.nightTourCount}本（1回＝2時間30分）`;
+        if (work.extraMinutes) msg += `\nツアー以外：${Math.floor(work.extraMinutes / 60)}時間${work.extraMinutes % 60}分`;
+        msg += `\n支給対象：${workH}時間${workM}分`;
+        msg += `\n※ツアー以外の仕事（事務所での引き継ぎ等）があった日、回数が違う日は管理者へご連絡ください。`;
       } else {
         const breakNote = totalMin > BREAK_THRESHOLD_MINUTES ? '（休憩１時間自動控除）' : '（休憩控除なし）';
         msg += `\n実労働：${workH}時間${workM}分${breakNote}`;
@@ -1372,7 +1390,7 @@ app.get('/api/liff', async (req, res) => {
           transportation: r.transportation,
           reserveOnly
         });
-        const tourCount = isGuideRole(user) && Number.isInteger(r.tour_count) ? r.tour_count : null;
+        const guide = guideBreakdownForDisplay(isGuideRole(user), r);
 
         totalWorkMin += wMin;
         totalPay += dayPay;
@@ -1383,8 +1401,10 @@ app.get('/api/liff', async (req, res) => {
           clockIn: r.clock_in ? r.clock_in.substring(0, 5) : null,
           clockOut: r.clock_out ? r.clock_out.substring(0, 5) : null,
           workMin: wMin,
-          workHours: reserveOnly ? 'リザーブのみ' : formatWorkHours(wMin, tourCount),
-          tourCount: tourCount,
+          workHours: reserveOnly ? 'リザーブのみ' : formatWorkHours(wMin, guide),
+          tourCount: guide ? guide.dayTours : null,
+          nightTourCount: guide ? guide.nightTours : null,
+          extraMinutes: guide ? guide.extraMinutes : null,
           reserveOnly: reserveOnly,
           penalty: penalty,
           rain: rain,
@@ -2155,7 +2175,7 @@ app.get('/api/admin/attendance', adminAuth, async (req, res) => {
       reserveOnly
     });
     const isGuide = isGuideRoleName(u.role);
-    const tourCount = isGuide && Number.isInteger(r.tour_count) ? r.tour_count : null;
+    const guide = guideBreakdownForDisplay(isGuide, r);
     return {
       id: r.id,
       date: r.date,
@@ -2165,9 +2185,11 @@ app.get('/api/admin/attendance', adminAuth, async (req, res) => {
       clockIn: r.clock_in ? r.clock_in.substring(0, 5) : '-',
       clockOut: r.clock_out ? r.clock_out.substring(0, 5) : '-',
       workMin: wMin,
-      workHours: reserveOnly ? 'リザーブのみ' : formatWorkHours(wMin, tourCount),
+      workHours: reserveOnly ? 'リザーブのみ' : formatWorkHours(wMin, guide),
       isGuide: isGuide,
-      tourCount: tourCount,
+      tourCount: guide ? guide.dayTours : null,
+      nightTourCount: guide ? guide.nightTours : null,
+      extraMinutes: guide ? guide.extraMinutes : null,
       tourCountManual: r.tour_count_manual === true,
       transportRaw: Number.isInteger(r.transportation) ? r.transportation : 0,
       reserveOnly: reserveOnly,
@@ -2281,6 +2303,8 @@ app.get('/api/admin/monthly-summary', adminAuth, async (req, res) => {
         workDays: 0,
         totalWorkMin: 0,
         totalTours: 0,
+        totalNightTours: 0,
+        totalExtraMin: 0,
         totalBasePay: 0,
         totalPenalty: 0,
         totalRain: 0,
@@ -2305,6 +2329,8 @@ app.get('/api/admin/monthly-summary', adminAuth, async (req, res) => {
     });
     if (r.clock_in && !r.reserve_only) s.workDays++;
     if (s.isGuide && Number.isInteger(r.tour_count)) s.totalTours += r.tour_count;
+    if (s.isGuide && Number.isInteger(r.night_tour_count)) s.totalNightTours += r.night_tour_count;
+    if (s.isGuide && Number.isInteger(r.extra_minutes)) s.totalExtraMin += r.extra_minutes;
     s.totalWorkMin += wMin;
     s.totalBasePay += basePay;
     s.totalPenalty += penalty;
@@ -2621,7 +2647,7 @@ app.post('/api/admin/approveClockOut', adminAuth, async (req, res) => {
     const workH = Math.floor(workMin / 60);
     const workM = workMin % 60;
     const workLine = workFields.tour_count !== undefined
-      ? `ツアー：${workFields.tour_count}本（1ツアー＝4時間）\n支給対象：${workH}時間${workM}分`
+      ? `昼ツアー：${workFields.tour_count}本／ナイト：${workFields.night_tour_count}本\n支給対象：${workH}時間${workM}分`
       : `実労働：${workH}時間${workM}分（休憩1時間自動控除）`;
     await pushToUser(rec.line_uid, `【退勤承認】${name}さん
 退勤時刻：${outTime}（管理者承認済）
@@ -2684,8 +2710,14 @@ app.post('/api/admin/recalculate', adminAuth, async (req, res) => {
     const totalMin = Math.round((roundedOut - roundedIn) / 60000);
     const role = roleMap[r.line_uid];
     // ガイドは1ツアー＝4時間。管理者がツアー数を確定した日はそのまま維持する。
-    const manualTourCount = r.tour_count_manual === true && Number.isInteger(r.tour_count) ? r.tour_count : null;
-    const work = calcWorkForRole({ role, spanMinutes: totalMin, manualTourCount, calcWorkMin });
+    const work = calcWorkForRole({
+      role,
+      spanMinutes: totalMin,
+      inTime: format(toZonedTime(roundedIn, 'Asia/Tokyo'), 'HH:mm'),
+      outTime: format(toZonedTime(roundedOut, 'Asia/Tokyo'), 'HH:mm'),
+      manual: manualGuideBreakdownFromRecord(r),
+      calcWorkMin
+    });
     await supabase.from('attendance').update(workUpdateFields(work)).eq('id', r.id);
     updated++;
   }
@@ -2695,7 +2727,7 @@ app.post('/api/admin/recalculate', adminAuth, async (req, res) => {
 
 // 勤怠レコードの出退勤時刻を手修正（管理者操作）
 app.post('/api/admin/updateAttendance', adminAuth, async (req, res) => {
-  const { attendanceId, clockIn, clockOut, transportation, tourCount } = req.body;
+  const { attendanceId, clockIn, clockOut, transportation, tourCount, nightTourCount, extraMinutes } = req.body;
   if (!attendanceId) return res.json({ success: false, error: 'attendanceId is required' });
 
   // 現在のレコードを取得
@@ -2747,16 +2779,38 @@ app.post('/api/admin/updateAttendance', adminAuth, async (req, res) => {
     updates.transportation = parsedFee.value;
   }
 
-  // ガイドのツアー数を管理者が確定する（自動判定より優先し、再計算でも維持）
-  let manualTourCount = rec.tour_count_manual === true && Number.isInteger(rec.tour_count) ? rec.tour_count : null;
-  if (tourCount !== undefined && tourCount !== null && String(tourCount).trim() !== '') {
-    if (!isGuide) return res.json({ success: false, error: 'ツアー数はガイドの勤怠だけに入力できます。' });
-    const parsedTours = normalizeTourCountInput(tourCount);
-    if (!parsedTours.ok) return res.json({ success: false, error: parsedTours.error });
-    manualTourCount = parsedTours.value;
-    updates.tour_count = manualTourCount;
+  // ガイドの内訳（昼ツアー・ナイト・ツアー以外の時間）を管理者が確定する。
+  // 自動判定より優先し、月次再計算でも維持する。入力が無い項目は今の値を引き継ぐ。
+  const provided = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+  let manual = manualGuideBreakdownFromRecord(rec);
+  if (provided(tourCount) || provided(nightTourCount) || provided(extraMinutes)) {
+    if (!isGuide) return res.json({ success: false, error: 'ツアー数・ツアー以外の時間はガイドの勤怠だけに入力できます。' });
+    const base = manual || {
+      dayTours: Number.isInteger(rec.tour_count) ? rec.tour_count : 0,
+      nightTours: Number.isInteger(rec.night_tour_count) ? rec.night_tour_count : 0,
+      extraMinutes: Number.isInteger(rec.extra_minutes) ? rec.extra_minutes : 0
+    };
+    manual = { ...base };
+    if (provided(tourCount)) {
+      const parsed = normalizeTourCountInput(tourCount);
+      if (!parsed.ok) return res.json({ success: false, error: parsed.error });
+      manual.dayTours = parsed.value;
+    }
+    if (provided(nightTourCount)) {
+      const parsed = normalizeNightTourCountInput(nightTourCount);
+      if (!parsed.ok) return res.json({ success: false, error: parsed.error });
+      manual.nightTours = parsed.value;
+    }
+    if (provided(extraMinutes)) {
+      const parsed = normalizeExtraMinutesInput(extraMinutes);
+      if (!parsed.ok) return res.json({ success: false, error: parsed.error });
+      manual.extraMinutes = parsed.value;
+    }
+    updates.tour_count = manual.dayTours;
+    updates.night_tour_count = manual.nightTours;
+    updates.extra_minutes = manual.extraMinutes;
     updates.tour_count_manual = true;
-    updates.work_minutes = manualTourCount * GUIDE_TOUR_MINUTES;
+    updates.work_minutes = guideWorkMinutes(manual);
   }
 
   // work_minutesを再計算
@@ -2767,7 +2821,7 @@ app.post('/api/admin/updateAttendance', adminAuth, async (req, res) => {
     const outDate = new Date(`${rec.date}T${outTimeStr}:00+09:00`);
     if (!isNaN(inDate) && !isNaN(outDate)) {
       const totalMin = Math.round((outDate - inDate) / 60000);
-      const work = calcWorkForRole({ role: userRow.role, spanMinutes: totalMin, manualTourCount, calcWorkMin });
+      const work = calcWorkForRole({ role: userRow.role, spanMinutes: totalMin, inTime: inTimeStr, outTime: outTimeStr, manual, calcWorkMin });
       Object.assign(updates, workUpdateFields(work));
     }
   }

@@ -1746,13 +1746,43 @@ function getConfiguredAdminPassword() {
   if (configuredPassword.trim().length < 12) return null;
   return configuredPassword;
 }
+// ログイン保持用トークン。パスワードの代わりにブラウザへ保存する「期限つきの通行証」。
+// 署名鍵はサーバーだけが持つ値から作るため、環境変数やDBの追加は不要。
+// ADMIN_PASSWORDを変更すると、発行済みのトークンはすべて無効になる。
+const ADMIN_SESSION_DAYS = 7;
+function signAdminSession(expiresAt) {
+  const key = crypto.createHmac('sha256', String(SUPABASE_KEY)).update(`trb-admin-session:${ADMIN_PASSWORD}`).digest();
+  return crypto.createHmac('sha256', key).update(`v1.${expiresAt}`).digest('hex');
+}
+function createAdminSession(now = Date.now()) {
+  const expiresAt = now + ADMIN_SESSION_DAYS * 24 * 60 * 60 * 1000;
+  return { token: `v1.${expiresAt}.${signAdminSession(expiresAt)}`, expiresAt };
+}
+function isValidAdminSession(token, now = Date.now()) {
+  if (!ADMIN_PASSWORD || !SUPABASE_KEY) return false;
+  const matched = /^v1\.(\d{13})\.([0-9a-f]{64})$/.exec(String(token || ''));
+  if (!matched || Number(matched[1]) <= now) return false;
+  return passwordMatches(matched[2], signAdminSession(matched[1]));
+}
 function adminAuth(req, res, next) {
+  const bearer = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+  if (bearer && isValidAdminSession(bearer[1])) return next();
   const pw = req.headers['x-admin-password'] || req.query.adminPassword || (req.body && req.body.adminPassword);
-  if (pw !== ADMIN_PASSWORD) {
-    return res.status(401).json({ success: false, error: '認証エラー' });
+  // ADMIN_PASSWORDが未設定のときは、必ず拒否する。
+  if (!ADMIN_PASSWORD || !passwordMatches(pw, ADMIN_PASSWORD)) {
+    return res.status(401).json({ success: false, code: 'ADMIN_AUTH_REQUIRED', error: '認証エラー' });
   }
   next();
 }
+
+// ログイン：管理者パスワードを確認し、期限つきトークンを返す
+app.post('/api/admin/session', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!ADMIN_PASSWORD || !SUPABASE_KEY || !passwordMatches(req.body && req.body.adminPassword, ADMIN_PASSWORD)) {
+    return res.status(401).json({ success: false, code: 'ADMIN_AUTH_REQUIRED', error: '認証エラー' });
+  }
+  return res.json({ success: true, ...createAdminSession() });
+});
 
 async function writeBankAccountAccessLog({ lineUid, viewerName = null, purpose, outcome, req }) {
   const { ipAddress, userAgent } = getRequestAuditContext(req);
